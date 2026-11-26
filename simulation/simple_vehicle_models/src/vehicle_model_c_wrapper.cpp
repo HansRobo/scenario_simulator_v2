@@ -22,6 +22,7 @@
 //   common : vm_set_input / vm_step / vm_step_dt / vm_get_x/y/yaw/vx/vy/steer/ax/wz / vm_destroy
 //   reset  : vm_reset_full / vm_reset_state
 //   delay  : vm_set_queues / vm_get_acc_q_size / vm_get_steer_q_size
+//            (delay_steer_vel では「acc」が速度指令のキュー・入力を指す)
 //            (delay 系派生のみ動作。ideal 系では no-op / 0 を返す)
 //
 // このラッパーは ament_target_dependencies(autoware_vehicle_msgs) と
@@ -36,6 +37,7 @@
 #include <memory>
 #include <simple_vehicle_models/sim_model_delay_steer_acc_geared_for_diffusion_planner.hpp>
 #include <simple_vehicle_models/sim_model_delay_steer_acc_geared_wo_fall_guard.hpp>
+#include <simple_vehicle_models/sim_model_delay_steer_vel.hpp>
 #include <simple_vehicle_models/sim_model_ideal_steer_acc.hpp>
 #include <simple_vehicle_models/sim_model_interface.hpp>
 #include <vector>
@@ -52,6 +54,7 @@ enum class VmModelType {
   IDEAL_STEER_ACC = 0,
   DELAY_STEER_ACC_GEARED_WO_FALL_GUARD = 1,
   DELAY_STEER_ACC_GEARED_FOR_DIFFUSION_PLANNER = 2,
+  DELAY_STEER_VEL = 3,
 };
 
 struct VmModel
@@ -82,17 +85,27 @@ static R for_queue_model(VmModel * m, R dflt, Fn fn)
 
 static int acc_queue_size(VmModel * m)
 {
+  if (auto * v = dynamic_cast<SimModelDelaySteerVel *>(m->impl.get())) {
+    return v->getVxQueueSize();
+  }
   return for_queue_model(m, 0, [](auto * model) { return model->getAccQueueSize(); });
 }
 
 static int steer_queue_size(VmModel * m)
 {
+  if (auto * v = dynamic_cast<SimModelDelaySteerVel *>(m->impl.get())) {
+    return v->getSteerQueueSize();
+  }
   return for_queue_model(m, 0, [](auto * model) { return model->getSteerQueueSize(); });
 }
 
 static void set_input_queues(
   VmModel * m, const std::deque<double> & acc_dq, const std::deque<double> & steer_dq)
 {
+  if (auto * v = dynamic_cast<SimModelDelaySteerVel *>(m->impl.get())) {
+    v->setInputQueues(acc_dq, steer_dq);
+    return;
+  }
   for_queue_model(m, 0, [&](auto * model) {
     model->setInputQueues(acc_dq, steer_dq);
     return 0;  // ideal 系等は queue 無し → no-op
@@ -208,6 +221,23 @@ VmModel * vm_create_delay_steer_acc_geared_for_diffusion_planner_x(
   return m;
 }
 
+// 速度指令入力の delay 派生 (SSv2 の DELAY_STEER_VEL と同じ引数順)。状態は x, y, yaw, vx, steer の 5 つで、
+// steer_bias・勾配入力は持たない。第 1 入力 (accel_des) とその delay queue は速度指令として扱う。
+VmModel * vm_create_delay_steer_vel(
+  double vx_lim, double steer_lim, double vx_rate_lim, double steer_rate_lim, double wheelbase,
+  double sub_dt, double vx_delay, double vx_time_constant, double steer_delay,
+  double steer_time_constant, double steer_dead_band)
+{
+  auto * m = new VmModel{};
+  m->type = VmModelType::DELAY_STEER_VEL;
+  m->impl = std::make_unique<SimModelDelaySteerVel>(
+    vx_lim, steer_lim, vx_rate_lim, steer_rate_lim, wheelbase, sub_dt, vx_delay, vx_time_constant,
+    steer_delay, steer_time_constant, steer_dead_band);
+  m->sub_dt = sub_dt;
+  m->steer_bias = 0.0;
+  return m;
+}
+
 // ヨーを駆動するタイヤ角 (steer 状態と同じ単位、bias を含まない) を上書きする。
 // reset 後に呼ぶ (reset は現在の steer 状態で seed する)。for_diffusion_planner 以外では no-op。
 void vm_set_yaw_steer(VmModel * m, double yaw_steer)
@@ -226,7 +256,8 @@ void vm_set_input(VmModel * m, double accel_des, double steer_des)
   Eigen::VectorXd u;
   switch (m->type) {
     case VmModelType::IDEAL_STEER_ACC:
-      // IDX_U: AX_DES=0, STEER_DES=1
+    case VmModelType::DELAY_STEER_VEL:
+      // IDX_U: AX_DES (VX_DES)=0, STEER_DES=1
       u.resize(2);
       u << accel_des, steer_des;
       break;
@@ -284,6 +315,18 @@ void vm_reset_full(
       reset_state_queues(m);
       break;
     }
+    case VmModelType::DELAY_STEER_VEL: {
+      Eigen::VectorXd s(5);
+      s << x, y, yaw, vx, steer_actual;
+      m->impl->setState(s);
+      Eigen::VectorXd wu(2);
+      wu << vx, steer_actual;
+      m->impl->setInput(wu);
+      const int warmup = std::max(acc_queue_size(m), steer_queue_size(m));
+      for (int i = 0; i < warmup; ++i) m->impl->update(m->sub_dt);
+      m->impl->setState(s);
+      break;
+    }
   }
 }
 
@@ -316,6 +359,12 @@ void vm_reset_state(
       m->impl->setGear(GearCommand::DRIVE);
       // state のみリセット時も遅延状態履歴を現在 state で seed し直す (command queue は不変)。
       reset_state_queues(m);
+      break;
+    }
+    case VmModelType::DELAY_STEER_VEL: {
+      Eigen::VectorXd s(5);
+      s << x, y, yaw, vx, steer_actual;
+      m->impl->setState(s);
       break;
     }
   }
@@ -371,6 +420,7 @@ void vm_integrate_to_horizons_slope(
   bool is_ideal = false;
   switch (m->type) {
     case VmModelType::IDEAL_STEER_ACC:
+    case VmModelType::DELAY_STEER_VEL:  // 速度追従: 勾配入力は持たない
       u.resize(2);
       is_ideal = true;
       break;
